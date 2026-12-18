@@ -1,0 +1,132 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GitOperations } from "../git/operations.ts";
+import type { BacklogConfig } from "../types/index.ts";
+
+describe("Offline Mode Configuration", () => {
+	let tempDir: string;
+	let gitOps: GitOperations;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "backlog-offline-test-"));
+		gitOps = new GitOperations(tempDir);
+	});
+
+	afterEach(async () => {
+		if (tempDir) {
+			await rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	describe("GitOperations.fetch()", () => {
+		it("should skip fetch when remoteOperations is false", async () => {
+			const config: BacklogConfig = {
+				projectName: "Test",
+				statuses: ["To Do", "Done"],
+				labels: [],
+				dateFormat: "YYYY-MM-DD",
+				remoteOperations: false,
+			};
+
+			gitOps.setConfig(config);
+
+			// Mock process.env.DEBUG to capture debug message
+			const originalDebug = process.env.DEBUG;
+			process.env.DEBUG = "1";
+
+			// Capture console.warn calls
+			const originalWarn = console.warn;
+			const warnMessages: string[] = [];
+			console.warn = (message: string) => {
+				warnMessages.push(message);
+			};
+
+			// This should not throw and should skip the actual fetch
+			await gitOps.fetch();
+
+			// Verify debug message was logged
+			expect(warnMessages).toContain("Remote operations are disabled in config. Skipping fetch.");
+
+			// Restore
+			if (originalDebug === undefined) {
+				delete process.env.DEBUG;
+			} else {
+				process.env.DEBUG = originalDebug;
+			}
+			console.warn = originalWarn;
+		});
+
+		it("should proceed with fetch when remoteOperations is true", async () => {
+			const config: BacklogConfig = {
+				projectName: "Test",
+				statuses: ["To Do", "Done"],
+				labels: [],
+				dateFormat: "YYYY-MM-DD",
+				remoteOperations: true,
+			};
+
+			gitOps.setConfig(config);
+
+			let capturedArgs: string[] = [];
+			const internals = gitOps as unknown as {
+				hasRemote: (remote?: string) => Promise<boolean>;
+				execGit: (args: string[]) => Promise<{ stdout: string; stderr: string }>;
+			};
+			const originalHasRemote = internals.hasRemote;
+			const originalExecGit = internals.execGit;
+			internals.hasRemote = async () => true;
+			internals.execGit = async (args: string[]) => {
+				capturedArgs = args;
+				return { stdout: "", stderr: "" };
+			};
+
+			try {
+				await gitOps.fetch();
+				expect(capturedArgs).toEqual(["fetch", "origin", "--prune", "--quiet", "--no-recurse-submodules"]);
+			} finally {
+				internals.hasRemote = originalHasRemote;
+				internals.execGit = originalExecGit;
+			}
+		});
+
+		it("should handle network errors gracefully", async () => {
+			const config: BacklogConfig = {
+				projectName: "Test",
+				statuses: ["To Do", "Done"],
+				labels: [],
+				dateFormat: "YYYY-MM-DD",
+				remoteOperations: true,
+			};
+
+			gitOps.setConfig(config);
+
+			// Capture console.warn calls
+			const originalWarn = console.warn;
+			const warnMessages: string[] = [];
+			console.warn = (message: string) => {
+				warnMessages.push(message);
+			};
+
+			// Mock execGit to simulate network error
+			type GitOperationsWithExecGit = { execGit: (args: string[]) => Promise<{ stdout: string; stderr: string }> };
+			const originalExecGit = (gitOps as unknown as GitOperationsWithExecGit).execGit;
+			(gitOps as unknown as GitOperationsWithExecGit).execGit = async (args: string[]) => {
+				if (args[0] === "fetch") {
+					throw new Error("could not resolve host github.com");
+				}
+				return originalExecGit.call(gitOps, args);
+			};
+
+			// Should not throw, should handle gracefully
+			await expect(async () => {
+				await gitOps.fetch();
+			}).not.toThrow();
+
+			// Restore
+			console.warn = originalWarn;
+			(gitOps as unknown as GitOperationsWithExecGit).execGit = originalExecGit;
+		});
+	});
+});

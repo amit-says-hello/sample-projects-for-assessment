@@ -1,0 +1,8 @@
+# macOS & OS metadata artifacts
+.DS_Store
+**/.DS_Store
+._*
+Thumbs.db
+
+# Excel temporary lock files
+~$*.xlsx

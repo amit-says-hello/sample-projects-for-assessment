@@ -1,0 +1,31 @@
+rich
+# git+https://github.com/huggingface/transformers.git
+# transformers, torch, torchvision, and numpy versions moved to setup.py extras_require to avoid conflicts
+# transformers==5.14.0
+# torchvision==0.29.2
+# torch==2.15.0
+# numpy==2.5.5
+
+sentence-transformers==6.3.0
+pypdf==7.3.1
+gradio_client==2.7.2
+pdf2image==1.17.1
+# mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64'
+# mlx-vlm==0.8.4; sys_platform == 'darwin' and platform_machine == 'arm64'
+# vllm==0.23.0
+ollama==0.6.5
+addict==2.4.0
+matplotlib==3.11.2
+mistralai==3.11.0
+
+# MLX dependencies moved to setup.py extras_require
+# Install with: pip install sparrow-parse[mlx] (Apple Silicon only)
+
+# vLLM dependencies moved to setup.py extras_require
+# Install with: pip install sparrow-parse[linux] (vLLM only)
+
+# Force reinstall:
+# pip install --force-reinstall -r requirements.txt
+
+# For pdf2image, additional step is required:
+# brew install poppler

@@ -1,0 +1,492 @@
+import { afterEach, expect, it } from "bun:test";
+import { JSDOM } from "jsdom";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
+import { renderToStaticMarkup } from "react-dom/server";
+import { withReadiness } from "../core/task-detail.ts";
+import type { TaskQuestion } from "../types";
+import SuperprojectTasksView from "../web/components/SuperprojectTasksView";
+import WorkspaceOverview from "../web/components/WorkspaceOverview";
+import WorkspacePage from "../web/components/WorkspacePage";
+import { WorkspaceProvider } from "../web/contexts/WorkspaceContext";
+import { overviewTaskProject } from "../web/lib/task-links";
+import { projectIdFromPath } from "../web/lib/workspace";
+import { labelWorkspaceProjects, readWorkspaceProject, type WorkspaceProjectView } from "../web/lib/workspace-overview";
+import { findCombobox, readComboboxChoices } from "./react-dom-input.ts";
+
+const originalFetch = globalThis.fetch;
+const originalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+afterEach(() => {
+	globalThis.fetch = originalFetch;
+	if (originalStorage) Object.defineProperty(globalThis, "localStorage", originalStorage);
+	else Reflect.deleteProperty(globalThis, "localStorage");
+});
+
+/** A date-only value `days` calendar days before today in the local time zone, the days the compact date counts. */
+function localDaysAgo(days: number): string {
+	const date = new Date();
+	date.setDate(date.getDate() - days);
+	const month = String(date.getMonth() + 1).padStart(2, "0");
+	const day = String(date.getDate()).padStart(2, "0");
+	return `${date.getFullYear()}-${month}-${day}`;
+}
+
+it("shows working-copy counts and keeps tasks, open questions, proposed decisions and drafts in their own project", async () => {
+	globalThis.localStorage = new JSDOM("", { url: "http://localhost" }).window.localStorage;
+	const names = ["First", "Second"];
+	const questions: Record<string, TaskQuestion[]> = {
+		// Out of number order, with Q2 answered: Q3 is the newest open question, the one the task lists first.
+		"TASK-1": [
+			{ index: 1, body: "Which storage?", createdDate: localDaysAgo(10) },
+			{ index: 3, body: "Which region?", createdDate: localDaysAgo(3) },
+			{ index: 2, body: "Which format?", createdDate: localDaysAgo(9), answer: { body: "Markdown", createdDate: localDaysAgo(8) } },
+		],
+		// Every question has its answer, so nothing waits.
+		"TASK-3": [{ index: 1, body: "Who owns it?", createdDate: localDaysAgo(5), answer: { body: "We do", createdDate: localDaysAgo(4) } }],
+	};
+	// Older than a week, so its row shows the date itself, in the configured dd/mm/yyyy.
+	const oldestDraftDate = localDaysAgo(40);
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		const url = new URL(String(input), "http://localhost");
+		const [, , id, , endpoint] = url.pathname.split("/");
+		if (!id || !names.includes(id)) throw new Error("Unscoped request: " + url);
+		const statuses = id === "First" ? ["To Do", "Building", "Done"] : ["Inbox", "Building", "Review", "Released"];
+		const records = [
+			{ id: "TASK-1", status: "Building", ordinal: 2 },
+			{ id: "TASK-2", status: statuses[0], ordinal: 8 },
+			{ id: "TASK-3", status: statuses[0], ordinal: 1 },
+			{ id: "TASK-4", status: statuses.at(-1) },
+			...(id === "Second" ? [{ id: "TASK-5", status: "review" }] : []),
+		].map((task) => ({
+			...task,
+			isReady: task.id === "TASK-2" || (task.id === "TASK-3" && id === "Second"),
+			isBlocked: id === "First" && (task.id === "TASK-1" || task.id === "TASK-3"),
+			title: id + " " + task.id,
+			assignee: [],
+			labels: [],
+			dependencies: [],
+			createdDate: "2026-11-01",
+			questions: questions[task.id],
+		}));
+		expect(endpoint).toBe("overview");
+		expect(url.searchParams.get("records")).toBe("true");
+		return Response.json({
+			config: { projectName: id, statuses, dateFormat: "dd/mm/yyyy" },
+			tasks: records,
+			openTasks: id === "First" ? 3 : 4,
+			statusCounts: statuses.map((status) => [
+				status,
+				records.filter((record) => record.status?.toLowerCase() === status.toLowerCase()).length,
+			]),
+			branch: "main",
+			decisions: ["Proposed", "Accepted"].map((status, index) => ({
+				id: "decision-" + (index + 1),
+				title: id + " proposal",
+				status,
+				date: localDaysAgo(1),
+			})),
+			drafts: [
+				{ id: "DRAFT-2", title: "Later", createdDate: localDaysAgo(20) },
+				{ id: "DRAFT-1", title: id + " draft", createdDate: oldestDraftDate },
+			],
+		});
+	}) as typeof fetch;
+	const views = await Promise.all(names.map((id) => readWorkspaceProject({ id, path: "/" + id }, "overview")));
+	expect(views.map((view) => view.openTasks)).toEqual([3, 4]);
+	const html = renderToStaticMarkup(
+		<MemoryRouter>
+			<WorkspaceOverview scopeEntry={{ ...views[0]!, id: "." }} projects={[...views, { id: "missing", path: "/missing", error: "Directory missing" }]} />
+		</MemoryRouter>,
+	);
+	const dom = new JSDOM(html).window.document;
+	// The root and two projects each have one task with questions, one proposal and two drafts.
+	expect(dom.querySelector("section h2 span")?.textContent).toBe("12");
+	expect(dom.querySelector('.overview-waiting[href="/projects/@root/drafts"]')).not.toBeNull();
+	for (const name of names) {
+		const card = dom.querySelector(`article[aria-label="${name}"]`)!;
+		expect(card.querySelector("h3 a")?.getAttribute("href")).toBe(`/projects/${name}`);
+		expect(card.textContent?.includes("Blocked")).toBe(name === "First");
+		const tasks = [...card.querySelectorAll("a[href*='/TASK-']")].map((link) => link.getAttribute("href"));
+		expect(tasks).toEqual(
+			(name === "First" ? [1, 2] : [1, 5, 3, 2]).map(
+				(number) => `/projects/${name}/board/TASK-${number}/${name.toLowerCase()}-task-${number}`,
+			),
+		);
+		const waiting = [...dom.querySelectorAll(`.overview-waiting[href^="/projects/${name}/"]`)];
+		expect(waiting.map((link) => link.getAttribute("href"))).toEqual([
+			`/projects/${name}/board/TASK-1/${name.toLowerCase()}-task-1#q3`,
+			`/projects/${name}/decisions/1/${name.toLowerCase()}-proposal`,
+			`/projects/${name}/drafts`,
+		]);
+		expect(waiting.map((link) => link.querySelector(".overview-title")?.textContent)).toEqual([
+			"Which region? and 1 more",
+			name + " proposal",
+			name + " draft and 1 more",
+		]);
+		expect(waiting.map((link) => link.querySelector(".overview-date")?.textContent)).toEqual([
+			"asked 3d ago",
+			"proposed yesterday",
+			"oldest " + oldestDraftDate.split("-").reverse().join("/"),
+		]);
+		expect(waiting.map((link) => link.querySelector(".overview-attribution")?.textContent)).toEqual([name, name, name]);
+	}
+	expect(
+		[...dom.querySelectorAll(".overview-completed")].map((link) => link.getAttribute("href")),
+	).toEqual([
+		"/projects/@root/board/TASK-4/first-task-4",
+		"/projects/First/board/TASK-4/first-task-4",
+		"/projects/Second/board/TASK-4/second-task-4",
+	]);
+	expect(dom.querySelector('[role="alert"]')?.textContent).toBe("Directory missing");
+});
+
+it("keeps root and child links distinct in All Tasks, including independent rows next to Flow paths", async () => {
+	const dom = new JSDOM("<div id='app'></div>", { url: "http://localhost/tasks" });
+	const previous = {
+		window: globalThis.window,
+		document: globalThis.document,
+		Node: globalThis.Node,
+		Element: globalThis.Element,
+		WebSocket: globalThis.WebSocket,
+		Event: globalThis.Event,
+		CustomEvent: globalThis.CustomEvent,
+		IS_REACT_ACT_ENVIRONMENT: Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT"),
+	};
+	Object.assign(globalThis, {
+		window: dom.window,
+		document: dom.window.document,
+		Node: dom.window.Node,
+		Element: dom.window.Element,
+		Event: dom.window.Event,
+		CustomEvent: dom.window.CustomEvent,
+		IS_REACT_ACT_ENVIRONMENT: true,
+		localStorage: dom.window.localStorage,
+		WebSocket: class { close() {} },
+	});
+
+	const mount = document.getElementById("app")!;
+	const root = createRoot(mount);
+	let projects = [{ id: "root", path: "./root" }];
+	globalThis.fetch = (async (input: RequestInfo | URL) => {
+		const url = new URL(String(input), "http://localhost");
+		if (url.pathname === "/api/workspace") return Response.json({ mode: "workspace", rootName: "Platform", projects });
+		if (!url.pathname.endsWith("/api/overview")) return Response.json({});
+		const name = projectIdFromPath(url.pathname) === "root" ? "Child" : "Platform";
+		const statuses = ["To Do", "Done"];
+		const tasks = [
+			{ id: "TASK-1", title: name + " launch", dependencies: [] },
+			...(name === "Child" ? [
+				{ id: "TASK-2", title: "Build", dependencies: [] },
+				{ id: "TASK-3", title: "Ship", dependencies: ["TASK-2"] },
+				{ id: "TASK-4", title: "Investigate", dependencies: ["TASK-99"] },
+			] : []),
+		].map((task) => ({ ...task, status: "To Do", labels: [], assignee: [], createdDate: "2026-12-01" }));
+		return Response.json({
+			config: { projectName: name, statuses },
+			openTasks: tasks.length,
+			statusCounts: [["To Do", tasks.length], ["Done", 0]],
+			tasks: withReadiness(tasks, { tasks, statuses, archivedTasks: [] }),
+			decisions: [],
+			drafts: [],
+		});
+	}) as typeof fetch;
+	try {
+		await act(async () => {
+			root.render(
+				<WorkspaceProvider rootName="Platform" projects={[{ id: "root", path: "./root" }]}>
+					<WorkspacePage />
+				</WorkspaceProvider>,
+			);
+		});
+		expect(mount.querySelector('nav a[href="/tasks"]')?.textContent).toContain("5");
+		const checkOwners = () => {
+			const links = [...mount.querySelectorAll<HTMLAnchorElement>('main a[href*="/TASK-1/"]')];
+			expect(links).toHaveLength(2);
+			for (const [title, owner] of [["Platform launch", "."], ["Child launch", "root"]] as const) {
+				const link = links.find((item) => item.textContent?.includes(title))!;
+				expect(overviewTaskProject(new URL(link.href))).toBe(owner);
+			}
+		};
+		checkOwners();
+		const buttons = () => [...mount.querySelectorAll<HTMLButtonElement>("main button")];
+		const click = (name: string) => act(() => buttons().find((button) => button.textContent?.includes(name))!.click());
+		await click("Flow");
+		checkOwners();
+		expect(mount.querySelector("main")?.textContent).toContain("2 Ready");
+		expect(buttons().some((button) => button.textContent?.includes("launch"))).toBe(false);
+		await click("Ship");
+		await click("Show blocker");
+		expect(mount.querySelector('main a[href*="/TASK-2/"]')?.textContent).toContain("Build");
+		await click("Investigate");
+		expect(mount.querySelector("main")?.textContent).toContain("TASK-99");
+		await click("Filter");
+		await click("Ready");
+		checkOwners();
+		expect(mount.querySelector("main")?.textContent).not.toContain("Ship");
+		await click("List");
+		expect(buttons().find((button) => button.textContent === "Ready")?.getAttribute("aria-pressed")).toBe("true");
+		projects = [];
+		await act(async () => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		expect(mount.querySelector('nav a[href="/tasks"]')?.textContent).toContain("1");
+		expect(mount.querySelector("main")?.textContent).not.toContain("Child launch");
+		projects = [{ id: "root", path: "./root" }];
+		await act(async () => {
+			window.dispatchEvent(new Event("focus"));
+		});
+		checkOwners();
+	} finally {
+		act(() => root.unmount());
+		Object.assign(globalThis, previous);
+		dom.window.close();
+	}
+});
+
+it("identifies two checkouts with the same display name in mixed project lists", () => {
+	const named = labelWorkspaceProjects([
+		{ id: "a", path: "/first", name: "Backend" },
+		{ id: "e", path: "/second", projectName: "Backend" },
+		{ id: "web", path: "/web", name: "Frontend" },
+	]);
+	expect(named.map((project) => project.name)).toEqual(["Backend (a)", "Backend (e)", "Frontend"]);
+});
+
+it("renders 3-level nested Domain Roll-Up Cards, scoped downward attribution, and subtree task filter options", async () => {
+	globalThis.localStorage = new JSDOM("", { url: "http://localhost" }).window.localStorage;
+	const makeOverview = (prefix: string, taskId: string, title: string, questionBody?: string) => {
+		const task = {
+			id: taskId,
+			title,
+			status: "In Progress",
+			assignee: [],
+			labels: [],
+			dependencies: [],
+			createdDate: "2026-12-01",
+			isReady: false,
+			isBlocked: false,
+			...(questionBody
+				? { questions: [{ index: 1, body: questionBody, createdDate: localDaysAgo(1) }] }
+				: {}),
+		};
+		return {
+			branch: "main",
+			taskPrefix: prefix,
+			dateFormat: "yyyy-mm-dd",
+			workflow: ["To Do", "In Progress", "Done"],
+			statusCounts: new Map([
+				["To Do", 0],
+				["In Progress", 1],
+				["Done", 1],
+			]),
+			inProgress: [task],
+			upNext: [],
+			upNextTotal: 0,
+			questionEntries: questionBody
+				? [{ task, question: { index: 1, body: questionBody, createdDate: localDaysAgo(1) }, more: 0 }]
+				: [],
+			proposed: [],
+			drafts: null,
+		};
+	};
+
+	const tree: WorkspaceProjectView[] = [
+		{
+			id: "commerce",
+			path: "/acme/commerce",
+			relativePath: "./commerce",
+			treePath: "commerce",
+			name: "Commerce",
+			isSuperproject: true,
+			children: ["checkout"],
+		},
+		{
+			id: "checkout",
+			path: "/acme/commerce/checkout",
+			relativePath: "./commerce/checkout",
+			treePath: "commerce/checkout",
+			name: "Checkout",
+			parentId: "commerce",
+			ancestors: [{ id: "commerce", name: "Commerce" }],
+			isSuperproject: true,
+			children: ["shop-fe"],
+		},
+		{
+			id: "shop-fe",
+			path: "/acme/commerce/checkout/shop-fe",
+			relativePath: "./commerce/checkout/shop-fe",
+			treePath: "commerce/checkout/shop-fe",
+			name: "Shop Storefront",
+			parentId: "checkout",
+			ancestors: [
+				{ id: "commerce", name: "Commerce" },
+				{ id: "checkout", name: "Checkout" },
+			],
+			openTasks: 1,
+			overview: makeOverview("FE-", "FE-1", "Build cart drawer", "Use slide-over drawer?"),
+		},
+		{
+			id: "identity",
+			path: "/acme/identity",
+			relativePath: "./identity",
+			treePath: "identity",
+			name: "Identity",
+			isSuperproject: true,
+			children: ["auth-api"],
+		},
+		{
+			id: "auth-api",
+			path: "/acme/identity/auth-api",
+			relativePath: "./identity/auth-api",
+			treePath: "identity/auth-api",
+			name: "Auth API",
+			parentId: "identity",
+			ancestors: [{ id: "identity", name: "Identity" }],
+			openTasks: 1,
+			overview: makeOverview("AUTH-", "AUTH-1", "Rotate JWT key", "RSA or EdDSA?"),
+		},
+	];
+
+	const rootHtml = renderToStaticMarkup(
+		<MemoryRouter>
+			<WorkspaceOverview projects={tree} />
+		</MemoryRouter>,
+	);
+	const rootDom = new JSDOM(rootHtml).window.document;
+	const commerceCard = rootDom.querySelector('article[aria-label="Commerce"]')!;
+	expect(commerceCard).toBeTruthy();
+	expect(commerceCard.querySelector('a[href="/projects/commerce"]')?.textContent).toBe("Commerce");
+	expect(commerceCard.querySelector('article[aria-label="Checkout"] a[href="/projects/checkout"]')?.textContent).toBe(
+		"Checkout",
+	);
+	expect(
+		[...rootDom.querySelectorAll(".overview-attribution")].map((node) => node.textContent),
+	).toEqual(["Commerce / Checkout / Shop Storefront", "Identity / Auth API"]);
+
+	// Inside Commerce, attribution is relative to Commerce and Identity is outside the scope.
+	const commerceDescendants = tree.filter((item) => item.id === "checkout" || item.id === "shop-fe");
+	const scopedHtml = renderToStaticMarkup(
+		<MemoryRouter>
+			<WorkspaceOverview projects={commerceDescendants} scopeEntry={tree[0]} scopeId="commerce" />
+		</MemoryRouter>,
+	);
+	const scopedDom = new JSDOM(scopedHtml).window.document;
+	expect(
+		[...scopedDom.querySelectorAll(".overview-attribution")].map((node) => node.textContent),
+	).toEqual(["Checkout / Shop Storefront"]);
+	expect(scopedDom.querySelector('article[aria-label="Identity"]')).toBeNull();
+
+	const interactiveDom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+		url: "http://localhost",
+	});
+	(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+	const prevWindow = globalThis.window;
+	const prevDoc = globalThis.document;
+	globalThis.window = interactiveDom.window as unknown as Window & typeof globalThis;
+	globalThis.document = interactiveDom.window.document as unknown as Document;
+	const mountNode = interactiveDom.window.document.getElementById("root")!;
+	const root = createRoot(mountNode);
+	try {
+		await act(async () => {
+			root.render(
+				<MemoryRouter>
+					<SuperprojectTasksView projects={tree} />
+				</MemoryRouter>,
+			);
+		});
+		const subprojectCombobox = findCombobox(mountNode, "Filter by subproject");
+		const optionLabels = readComboboxChoices(subprojectCombobox).map((option) => option.label);
+		expect(optionLabels).toEqual([
+			"All subprojects (2)",
+			"Commerce",
+			"Commerce / Checkout",
+			"Commerce / Checkout / Shop Storefront",
+			"Identity",
+			"Identity / Auth API",
+		]);
+	} finally {
+		act(() => root.unmount());
+		globalThis.window = prevWindow;
+		globalThis.document = prevDoc;
+	}
+
+	expect(overviewTaskProject({ pathname: "/projects/commerce", search: "?project=shop-fe&task=FE-1" })).toBe("shop-fe");
+});
+
+it("collapses and expands draft rows inside Waiting for you and persists the toggle state in localStorage", async () => {
+	const domEnv = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", {
+		url: "http://localhost",
+	});
+	(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+	const prevWindow = globalThis.window;
+	const prevDoc = globalThis.document;
+	globalThis.window = domEnv.window as unknown as Window & typeof globalThis;
+	globalThis.document = domEnv.window.document as unknown as Document;
+	globalThis.localStorage = domEnv.window.localStorage;
+
+	globalThis.fetch = (async () =>
+		Response.json({
+			config: { projectName: "Alpha", statuses: ["To Do", "In Progress", "Done"], dateFormat: "yyyy-mm-dd" },
+			tasks: [
+				{
+					id: "ALP-1",
+					title: "Ship login",
+					status: "In Progress",
+					assignee: [],
+					labels: [],
+					dependencies: [],
+					createdDate: "2026-12-01",
+					questions: [{ index: 1, body: "Use passkeys?", createdDate: localDaysAgo(1) }],
+				},
+			],
+			openTasks: 1,
+			statusCounts: [
+				["To Do", 0],
+				["In Progress", 1],
+				["Done", 0],
+			],
+			branch: "main",
+			decisions: [],
+			drafts: [
+				{ id: "DRAFT-1", title: "Audit SSO", createdDate: localDaysAgo(5) },
+				{ id: "DRAFT-2", title: "Rotate keys", createdDate: localDaysAgo(2) },
+			],
+		})) as unknown as typeof fetch;
+
+	const project = await readWorkspaceProject({ id: "alpha", path: "/alpha" }, "overview");
+	const mountNode = domEnv.window.document.getElementById("root")!;
+	const root = createRoot(mountNode);
+	try {
+		await act(async () => {
+			root.render(
+				<MemoryRouter>
+					<WorkspaceOverview projects={[project]} />
+				</MemoryRouter>,
+			);
+		});
+		expect(mountNode.querySelector('a[href="/projects/alpha/drafts"]')).toBeTruthy();
+		const toggle = mountNode.querySelector<HTMLButtonElement>(".overview-drafts-toggle")!;
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+		await act(async () => {
+			toggle.click();
+		});
+		expect(toggle.getAttribute("aria-expanded")).toBe("false");
+		expect(domEnv.window.localStorage.getItem("overviewDraftsCollapsed")).toBe("true");
+		expect(mountNode.querySelector('a[href="/projects/alpha/drafts"]')).toBeNull();
+		// Blocking open question stays visible while drafts are collapsed.
+		expect(mountNode.querySelector('a[href*="#q1"]')).toBeTruthy();
+
+		await act(async () => {
+			toggle.click();
+		});
+		expect(toggle.getAttribute("aria-expanded")).toBe("true");
+		expect(domEnv.window.localStorage.getItem("overviewDraftsCollapsed")).toBe("false");
+		expect(mountNode.querySelector('a[href="/projects/alpha/drafts"]')).toBeTruthy();
+	} finally {
+		act(() => root.unmount());
+		globalThis.window = prevWindow;
+		globalThis.document = prevDoc;
+	}
+});

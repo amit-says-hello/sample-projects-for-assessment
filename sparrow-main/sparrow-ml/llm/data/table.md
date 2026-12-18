@@ -1,0 +1,6 @@
+<table><thead><tr><td>Date</td><td>Description</td><td>Withdrawal</td><td>Deposit</td><td>Balance</td></tr></thead><tbody><tr><td>02/01</td><td>PGD EasyPay 
+Debit</td><td>203.24</td><td></td><td>22,098.23</td></tr><tr><td>02/02</td><td>AB&amp;B Online Payment*****</td><td>71.23</td><td></td><td>22,027.00</td></tr><tr><td>02/04</td><td>Check No. 
+2345</td><td></td><td>450.00</td><td>22,477.00</td></tr><tr><td>02/05</td><td>Payroll Direct Dep 23422342 Giants</td><td></td><td>2,534.65</td><td>25,011.65</td></tr><tr><td>02/06</td><td>Signature POS Debit - 
+TJP</td><td>84.50</td><td></td><td>24,927.15</td></tr><tr><td>02/07</td><td>Check No. 234</td><td>1,400.00</td><td></td><td>23,527.15</td></tr><tr><td>02/08</td><td>Check No. 342</td><td></td><td>25.00</td><td>23,552.15</td></tr><tr><td>02/09</td><td>FPB 
+AutoPay**** Credit Card</td><td>456.02</td><td></td><td>23,096.13</td></tr><tr><td>02/08</td><td>Check No. 123</td><td></td><td>25.00</td><td>23,552.15</td></tr><tr><td>02/09</td><td>FPB AutoPay**** Credit 
+Card</td><td>156.02</td><td></td><td>23,096.13</td></tr><tr><td>02/08</td><td>Cash Deposit</td><td></td><td>25.00</td><td>23,552.15</td></tr></tbody></table>
